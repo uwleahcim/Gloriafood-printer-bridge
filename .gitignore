@@ -1,0 +1,23 @@
+# Python build output
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Runtime order data (contains customer names, phones, addresses)
+accepted_data.json
+pending_data.json
+canceled_data.json
+rejected_data.json
+timed_out_data.json
+
+# Runtime state
+redo_heartbeat.json
+
+# Local secrets (API keys, passwords)
+local_secrets.py
+.env
+
+# OS / editor
+.DS_Store
+

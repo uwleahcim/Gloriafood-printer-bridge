@@ -1,0 +1,22 @@
+# REDO.PY Runtime Configuration
+# Edit this file while the app is running to change settings
+# Changes are applied on the next loop cycle
+
+# aheadtime: Minutes ahead of fulfill time to fire orders (food prep time)
+aheadtime=17
+
+
+# wait_time: Seconds between polling cycles
+wait_time=30
+
+
+# delivery_buffer: Extra minutes to add for delivery orders on top of
+# the estimated driving time (accounts for parking, finding address, etc.)
+delivery_buffer=5
+
+
+# delivery_speed_mph: Assumed average driving speed in mph for delivery
+# time estimation. Used with straight-line distance * 1.4 road factor.
+delivery_speed_mph=25
+
+
