@@ -70,6 +70,11 @@ class PrinterManager:
         self.printer = None
         self.connected = False
         self.lock = threading.Lock()
+        # Set when an operation fails after all retries. While set, further
+        # operations fail immediately so one stuck printer cannot stall the
+        # whole loop (which triggered the "hung" alarm and a restart).
+        # Cleared at the start of each loop by open_all_printers().
+        self.down_this_cycle = False
         
     def connect(self):
         """Establish connection to the printer."""
@@ -146,6 +151,9 @@ class PrinterManager:
         Returns:
             True if operation succeeded, False otherwise
         """
+        if self.down_this_cycle:
+            return False
+
         last_error = None
         
         for attempt in range(self.max_retries):
@@ -174,6 +182,10 @@ class PrinterManager:
                     break
         
         print(f"[PrinterManager] {self.name} operation failed after {self.max_retries} attempts. Last error: {last_error}")
+        if last_error is None or self.is_connection_error(last_error):
+            # Printer unreachable or stuck (not a bad-data error for one ticket)
+            print(f"[PrinterManager] Skipping {self.name} for the rest of this cycle")
+            self.down_this_cycle = True
         return False
     
     # Convenience methods that wrap common printer operations
@@ -205,67 +217,112 @@ class PrintJobTracker:
     """
     Tracks which printers have successfully printed for each order.
     Prevents duplicate prints when recovering from errors.
+
+    The state is saved to PRINT_STATE_FILE after every change, so a restart of
+    this script (e.g. after the "order system is hung" alarm) does not forget
+    what was already printed. Without this, a restart while one printer was
+    stuck reprinted every unfinished order on ALL printers.
+    Entries older than PRINT_STATE_MAX_AGE are dropped.
     """
-    
-    def __init__(self):
-        # Structure: {order_id: {printer_name: {'ticket': bool, 'batch': bool}}}
+
+    def __init__(self, state_file=None, max_age=None):
+        # Structure: {order_id(str): {'ts': epoch, 'printers': {printer_name: {'ticket': bool, 'batch': bool}}}}
         self.print_status = {}
         self.lock = threading.Lock()
-    
+        self.state_file = state_file
+        self.max_age = max_age
+        self._load()
+
+    @staticmethod
+    def _key(order_id):
+        return str(order_id)
+
+    def _load(self):
+        if not self.state_file or not os.path.exists(self.state_file):
+            return
+        try:
+            with open(self.state_file, 'r') as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                self.print_status = data
+                self._prune()
+                print(f"[PrintJobTracker] Loaded print state for {len(self.print_status)} orders from {self.state_file}")
+        except Exception as e:
+            print(f"[PrintJobTracker] Could not load {self.state_file}: {e}")
+            self.print_status = {}
+
+    def _prune(self):
+        if not self.max_age:
+            return
+        cutoff = time.time() - self.max_age
+        for k in [k for k, v in self.print_status.items() if v.get('ts', 0) < cutoff]:
+            del self.print_status[k]
+
+    def _save(self):
+        """Write state atomically. Caller must hold self.lock."""
+        if not self.state_file:
+            return
+        try:
+            self._prune()
+            tmp_file = self.state_file + ".tmp"
+            with open(tmp_file, 'w') as f:
+                json.dump(self.print_status, f)
+            os.replace(tmp_file, self.state_file)
+        except Exception as e:
+            print(f"[PrintJobTracker] Error saving {self.state_file}: {e}")
+
+    def _printer_entry(self, order_id, printer_name):
+        """Get (creating if needed) the entry for an order/printer. Caller must hold self.lock."""
+        entry = self.print_status.setdefault(self._key(order_id), {'ts': time.time(), 'printers': {}})
+        return entry['printers'].setdefault(printer_name, {'ticket': False, 'batch': False})
+
+    def _get(self, order_id, printer_name, kind):
+        entry = self.print_status.get(self._key(order_id))
+        if entry is None:
+            return False
+        return entry['printers'].get(printer_name, {}).get(kind, False)
+
     def start_order(self, order_id):
         """Initialize tracking for a new order."""
         with self.lock:
-            if order_id not in self.print_status:
-                self.print_status[order_id] = {}
-    
+            if self._key(order_id) not in self.print_status:
+                self.print_status[self._key(order_id)] = {'ts': time.time(), 'printers': {}}
+
     def mark_ticket_printed(self, order_id, printer_name):
         """Mark that a ticket was successfully printed for an order on a specific printer."""
         with self.lock:
-            if order_id not in self.print_status:
-                self.print_status[order_id] = {}
-            if printer_name not in self.print_status[order_id]:
-                self.print_status[order_id][printer_name] = {'ticket': False, 'batch': False}
-            self.print_status[order_id][printer_name]['ticket'] = True
-    
+            self._printer_entry(order_id, printer_name)['ticket'] = True
+            self._save()
+
     def mark_batch_printed(self, printer_name, order_ids):
         """Mark that a batch was printed for multiple orders on a specific printer."""
         with self.lock:
             for order_id in order_ids:
-                if order_id not in self.print_status:
-                    self.print_status[order_id] = {}
-                if printer_name not in self.print_status[order_id]:
-                    self.print_status[order_id][printer_name] = {'ticket': False, 'batch': False}
-                self.print_status[order_id][printer_name]['batch'] = True
-    
+                self._printer_entry(order_id, printer_name)['batch'] = True
+            self._save()
+
     def is_ticket_printed(self, order_id, printer_name):
         """Check if a ticket was already printed for an order on a specific printer."""
         with self.lock:
-            return (order_id in self.print_status and 
-                    printer_name in self.print_status[order_id] and 
-                    self.print_status[order_id][printer_name].get('ticket', False))
-    
+            return self._get(order_id, printer_name, 'ticket')
+
     def is_batch_printed(self, printer_name, order_ids):
         """Check if batch was printed for all orders in the list on a specific printer."""
         with self.lock:
-            for order_id in order_ids:
-                if order_id not in self.print_status:
-                    return False
-                if printer_name not in self.print_status[order_id]:
-                    return False
-                if not self.print_status[order_id][printer_name].get('batch', False):
-                    return False
-            return True
-    
+            return all(self._get(order_id, printer_name, 'batch') for order_id in order_ids)
+
     def clear_order(self, order_id):
         """Remove tracking for an order (after it's fully processed)."""
         with self.lock:
-            if order_id in self.print_status:
-                del self.print_status[order_id]
-    
+            if self._key(order_id) in self.print_status:
+                del self.print_status[self._key(order_id)]
+                self._save()
+
     def clear_all(self):
         """Clear all tracking data."""
         with self.lock:
             self.print_status.clear()
+            self._save()
 
 
 # ============================================================================
@@ -290,8 +347,10 @@ printerManagers = {
     'soup': soupPtrMgr
 }
 
-# Global print job tracker
-printJobTracker = PrintJobTracker()
+# Global print job tracker (persisted next to this script so restarts don't reprint)
+PRINT_STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "print_state.json")
+PRINT_STATE_MAX_AGE = 12 * 3600  # forget orders after 12 hours
+printJobTracker = PrintJobTracker(PRINT_STATE_FILE, PRINT_STATE_MAX_AGE)
 
 
 # NOTE: Legacy printer objects removed - they were causing OSError spam
@@ -993,13 +1052,22 @@ def print_batch_improved(batchDict, order_ids):
             elif len(batchDict["time"]) > 0:
                 timeStr = get_kitchen_readable_time(str(min(batchDict["time"]))) + "-" + get_kitchen_readable_time(str(max(batchDict["time"])))
             continue
-            
+
+        if not ptr.startswith("PTR_"):
+            continue  # bookkeeping keys such as "time_by_ptr"
+
         # Skip certain printers for batch
         if ptr == "PTR_TAKEOUT" or ptr == "PTR_SUSHI" or ptr == "PTR_BAR":
             continue
-        
+
         if len(batchDict.get(ptr, [])) == 0:
             continue
+
+        # Header time range: only the orders actually on this printer's batch
+        ptr_times = [t for t in batchDict.get("time_by_ptr", {}).get(ptr, {}).values() if t is not None]
+        ptrTimeStr = timeStr
+        if ptr_times:
+            ptrTimeStr = get_kitchen_readable_time(str(min(ptr_times))) + "-" + get_kitchen_readable_time(str(max(ptr_times)))
             
         keyPtrStr = ptr[4:].lower()
         printer_mgr = printerManagers.get(keyPtrStr)
@@ -1035,7 +1103,7 @@ def print_batch_improved(batchDict, order_ids):
                 success = False
                 continue
                 
-            if not printer_mgr.text(" " + timeStr + " \n"):
+            if not printer_mgr.text(" " + ptrTimeStr + " \n"):
                 success = False
                 continue
             
@@ -1168,8 +1236,19 @@ def print_ticket_improved(row, batchDict):
                     PTR_DICT_flags[ptr] = PTR_DICT_flags[ptr] or int(menuPOS.itemPOS[itemPosStr][ptr].strip() or 0)
                     if batchDict.get(ptr) is None:
                         batchDict[ptr] = []
-                    
+
+                    # Don't add this order's items to a batch printer that already
+                    # printed them. An order stays unfinished (printed=False) while
+                    # any one printer is stuck, so it comes back every cycle; without
+                    # this check its items were reprinted on the working batch
+                    # printers each time a new order fired alongside it.
+                    if printJobTracker.is_batch_printed(ptr[4:].lower(), [order_id]):
+                        continue
+
                     if int(menuPOS.itemPOS[itemPosStr][ptr].strip() or 0):
+                        # Remember which orders this batch printer is printing, so its
+                        # header time range only covers those orders
+                        batchDict.setdefault("time_by_ptr", {}).setdefault(ptr, {})[order_id] = row["fulfill_at"]
                         if batchDict.get(ptr) is None:
                             batchDict[ptr] = []
                         
@@ -1738,6 +1817,7 @@ def open_all_printers():
         # Skip duplicates (rice and soup point to same printer as takeout)
         if name in ['rice', 'soup']:
             continue
+        mgr.down_this_cycle = False
         mgr.connect()
 
 

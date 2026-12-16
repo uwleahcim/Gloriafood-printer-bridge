@@ -21,3 +21,7 @@ local_secrets.py
 # OS / editor
 .DS_Store
 
+
+# Which orders were already printed on which printer (survives restarts)
+print_state.json
+print_state.json.tmp
