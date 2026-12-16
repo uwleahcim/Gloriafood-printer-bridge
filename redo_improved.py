@@ -311,6 +311,14 @@ class PrintJobTracker:
         with self.lock:
             return all(self._get(order_id, printer_name, 'batch') for order_id in order_ids)
 
+    def printed_count(self, order_id):
+        """How many tickets and batch slips have printed for this order so far."""
+        with self.lock:
+            entry = self.print_status.get(self._key(order_id))
+            if entry is None:
+                return 0
+            return sum(int(v.get("ticket", False)) + int(v.get("batch", False)) for v in entry["printers"].values())
+
     def clear_order(self, order_id):
         """Remove tracking for an order (after it's fully processed)."""
         with self.lock:
@@ -358,6 +366,14 @@ printJobTracker = PrintJobTracker(PRINT_STATE_FILE, PRINT_STATE_MAX_AGE)
 
 
 batch_flag = 1
+
+# Stations that no longer print anything (tickets or batch slips).
+# Rice and soup used to print on the takeout printer.
+DISABLED_STATIONS = {"PTR_RICE", "PTR_SOUP"}
+
+# Stations that get an individual ticket but never a batch slip
+NO_BATCH_STATIONS = {"PTR_TAKEOUT", "PTR_SUSHI", "PTR_BAR"}
+
 send_sms = 1
 always_load_data = 0
 holiday_flag = 0
@@ -1057,7 +1073,7 @@ def print_batch_improved(batchDict, order_ids):
             continue  # bookkeeping keys such as "time_by_ptr"
 
         # Skip certain printers for batch
-        if ptr == "PTR_TAKEOUT" or ptr == "PTR_SUSHI" or ptr == "PTR_BAR":
+        if ptr in NO_BATCH_STATIONS or ptr in DISABLED_STATIONS:
             continue
 
         if len(batchDict.get(ptr, [])) == 0:
@@ -1242,6 +1258,8 @@ def print_ticket_improved(row, batchDict):
                     # any one printer is stuck, so it comes back every cycle; without
                     # this check its items were reprinted on the working batch
                     # printers each time a new order fired alongside it.
+                    if ptr in DISABLED_STATIONS:
+                        continue
                     if printJobTracker.is_batch_printed(ptr[4:].lower(), [order_id]):
                         continue
 
@@ -1310,6 +1328,8 @@ def print_ticket_improved(row, batchDict):
         
         # Print to each printer
         for key in PTR_DICT_flags:
+            if key in DISABLED_STATIONS:
+                continue
             if batch_flag == 1:
                 if key == 'PTR_LINE' or key == 'PTR_SOUP':
                     continue
@@ -1758,8 +1778,12 @@ def fire_orders_improved(ahead_time, config=None):
             order_ids.append(row["id"])
             
             # Print individual ticket
+            count_before = printJobTracker.printed_count(row["id"])
             printed = print_ticket_improved(row, batchDict)
-            time.sleep(4)
+            # Pause between orders only if something actually printed, so retried
+            # orders waiting on a stuck printer don't slow every cycle down
+            if printJobTracker.printed_count(row["id"]) != count_before:
+                time.sleep(4)
             
             # Only mark as successfully printed if print succeeded
             fired_ids.append(('fired', printed, row["id"]))
@@ -1770,6 +1794,18 @@ def fire_orders_improved(ahead_time, config=None):
         if batch_flag == 1 and order_ids:
             batch_results = print_batch_improved(batchDict, order_ids)
             print(f"[FireOrders] Batch print results: {batch_results}")
+            
+            # An order only counts as printed once its batch slips printed too.
+            # Otherwise a stuck line/app printer never got the order again.
+            batch_orders = batchDict.get("time_by_ptr", {})
+            for i, (status, printed, oid) in enumerate(fired_ids):
+                for ptr, ptr_orders in batch_orders.items():
+                    if ptr in NO_BATCH_STATIONS or ptr in DISABLED_STATIONS:
+                        continue
+                    if oid in ptr_orders and not printJobTracker.is_batch_printed(ptr[4:].lower(), [oid]):
+                        print(f"[FireOrders] Order {oid} batch slip not printed on {ptr[4:].lower()}, will retry")
+                        fired_ids[i] = (status, False, oid)
+                        break
         
         # Cut app printer at the end
         if cut_flag:
