@@ -47,6 +47,11 @@ STATE_DIR = os.path.expanduser("~/.gloriafood-scanner")
 CERT_FILE = os.path.join(STATE_DIR, "cert.pem")
 KEY_FILE = os.path.join(STATE_DIR, "key.pem")
 NAMES_FILE = os.path.join(STATE_DIR, "cert_names.txt")
+CA_CERT_FILE = os.path.join(STATE_DIR, "ca.pem")
+CA_KEY_FILE = os.path.join(STATE_DIR, "ca-key.pem")
+CA_DER_FILE = os.path.join(STATE_DIR, "ca.crt")
+STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scanner_static")
+STATIC_TYPES = {".png": "image/png", ".js": "text/javascript; charset=utf-8"}
 SECRET_FILE = os.path.join(STATE_DIR, "key")
 PAGE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scan_page.html")
 
@@ -100,36 +105,69 @@ def local_hostname():
     return name if name.endswith(".local") else name + ".local"
 
 
-def ensure_certificate(ips, hostname):
-    """Make a self-signed certificate covering this computer's current names."""
-    names = ["DNS:" + hostname, "DNS:localhost", "IP:127.0.0.1"] + ["IP:" + ip for ip in ips]
-    wanted = ",".join(names)
-    if (os.path.exists(CERT_FILE) and os.path.exists(KEY_FILE)
-            and os.path.exists(NAMES_FILE)
-            and set(open(NAMES_FILE).read().strip().split(",")) == set(names)):
-        return
-    print("[ScanServer] Creating a certificate for: " + ", ".join(n.split(":", 1)[1] for n in names))
-    config = (
-        "[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n"
-        "[dn]\nCN=GloriaFood Scanner\nO=China Sky\n"
-        "[ext]\nsubjectAltName=" + wanted + "\n"
-        "basicConstraints=critical,CA:FALSE\n"
-        "keyUsage=critical,digitalSignature,keyEncipherment\n"
-        "extendedKeyUsage=serverAuth\n"
-    )
+def _openssl(args, config):
     with tempfile.NamedTemporaryFile("w", suffix=".cnf", delete=False) as f:
         f.write(config)
         cnf = f.name
     try:
-        subprocess.run(
-            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256",
-             "-days", "825", "-keyout", KEY_FILE, "-out", CERT_FILE, "-config", cnf],
-            check=True, capture_output=True)
+        subprocess.run(["openssl"] + args + ["-config" if args[0] == "req" else "-extfile", cnf],
+                       check=True, capture_output=True)
     finally:
         os.unlink(cnf)
+
+
+def ensure_ca():
+    """
+    A small certificate authority for this computer only. A phone that installs
+    and trusts ca.crt (link on the scanner page) trusts the scanner with no
+    warning, which the installed app needs on iPhone and Android.
+    """
+    if os.path.exists(CA_CERT_FILE) and os.path.exists(CA_KEY_FILE):
+        return False
+    print("[ScanServer] Creating the China Sky Scanner certificate authority")
+    _openssl(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256", "-days", "3650",
+              "-keyout", CA_KEY_FILE, "-out", CA_CERT_FILE],
+             "[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n"
+             "[dn]\nCN=China Sky Scanner CA (" + socket.gethostname() + ")\nO=China Sky\n"
+             "[ext]\nbasicConstraints=critical,CA:TRUE,pathlen:0\n"
+             "keyUsage=critical,keyCertSign,cRLSign\n"
+             "subjectKeyIdentifier=hash\n")
+    os.chmod(CA_KEY_FILE, 0o600)
+    subprocess.run(["openssl", "x509", "-in", CA_CERT_FILE, "-outform", "der", "-out", CA_DER_FILE],
+                   check=True, capture_output=True)
+    return True
+
+
+def ensure_certificate(ips, hostname):
+    """Server certificate for this computer's current names, signed by our CA."""
+    new_ca = ensure_ca()
+    names = ["DNS:" + hostname, "DNS:localhost", "IP:127.0.0.1"] + ["IP:" + ip for ip in ips]
+    wanted = ",".join(names)
+    marker = "ca-signed:" + wanted
+    if (not new_ca and os.path.exists(CERT_FILE) and os.path.exists(KEY_FILE)
+            and os.path.exists(NAMES_FILE)
+            and open(NAMES_FILE).read().strip().startswith("ca-signed:")
+            and set(open(NAMES_FILE).read().strip()[10:].split(",")) == set(names)):
+        return
+    print("[ScanServer] Creating a certificate for: " + ", ".join(n.split(":", 1)[1] for n in names))
+    csr = os.path.join(STATE_DIR, "server.csr")
+    _openssl(["req", "-new", "-newkey", "rsa:2048", "-nodes", "-sha256",
+              "-keyout", KEY_FILE, "-out", csr],
+             "[req]\ndistinguished_name=dn\nprompt=no\n[dn]\nCN=China Sky Scanner\nO=China Sky\n")
+    # Apple requires 825 days or less, serverAuth and the names in subjectAltName
+    _openssl(["x509", "-req", "-in", csr, "-CA", CA_CERT_FILE, "-CAkey", CA_KEY_FILE,
+              "-CAcreateserial", "-sha256", "-days", "825", "-out", CERT_FILE],
+             "subjectAltName=" + wanted + "\n"
+             "basicConstraints=critical,CA:FALSE\n"
+             "keyUsage=critical,digitalSignature,keyEncipherment\n"
+             "extendedKeyUsage=serverAuth\n")
+    os.unlink(csr)
     os.chmod(KEY_FILE, 0o600)
+    # Send the CA along with the server certificate
+    with open(CERT_FILE, "a") as f:
+        f.write(open(CA_CERT_FILE).read())
     with open(NAMES_FILE, "w") as f:
-        f.write(wanted + "\n")
+        f.write(marker + "\n")
 
 
 def load_secret():
@@ -184,6 +222,50 @@ class ScanHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_file(self, filename, content_type, extra_headers=None):
+        try:
+            with open(filename, "rb") as f:
+                body = f.read()
+        except OSError:
+            return self._send(404, {"ok": False, "error": "Not found"})
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache")
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _manifest(self):
+        """
+        App manifest. The installed app keeps its own storage on iPhone, so the
+        start link carries the key when the page asks with the right one.
+        """
+        query = self.path.split("?", 1)[1] if "?" in self.path else ""
+        k = dict(p.split("=", 1) for p in query.split("&") if "=" in p).get("k", "")
+        start = "/"
+        if k and hmac.compare_digest(k, self.secret):
+            start = "/?k=" + k
+        return {
+            "name": "China Sky Order Scanner",
+            "short_name": "Scanner",
+            "description": "Scan order tickets to mark them ready",
+            "id": "/",
+            "start_url": start,
+            "scope": "/",
+            "display": "standalone",
+            "orientation": "portrait",
+            "background_color": "#8b1b34",
+            "theme_color": "#8b1b34",
+            "icons": [
+                {"src": "/static/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+                {"src": "/static/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+                {"src": "/static/icon-maskable-512.png", "sizes": "512x512", "type": "image/png",
+                 "purpose": "maskable"},
+            ],
+        }
+
     def _authorized(self):
         key = self.headers.get("X-Scan-Key", "")
         return bool(key) and hmac.compare_digest(key, self.secret)
@@ -197,6 +279,18 @@ class ScanHandler(BaseHTTPRequestHandler):
             except OSError:
                 return self._send(500, "scan_page.html is missing", "text/plain")
             return self._send(200, page, "text/html; charset=utf-8")
+        if path == "/manifest.webmanifest":
+            return self._send(200, self._manifest(), "application/manifest+json")
+        if path == "/sw.js":
+            return self._send_file(os.path.join(STATIC_DIR, "sw.js"), "text/javascript; charset=utf-8")
+        if path in ("/ca.crt", "/china-sky-scanner-ca.crt"):
+            return self._send_file(CA_DER_FILE, "application/x-x509-ca-cert",
+                                   {"Content-Disposition": 'attachment; filename="china-sky-scanner.crt"'})
+        if path.startswith("/static/"):
+            name = os.path.basename(path)
+            ext = os.path.splitext(name)[1]
+            if name and ext in STATIC_TYPES:
+                return self._send_file(os.path.join(STATIC_DIR, name), STATIC_TYPES[ext])
         if path == "/api/ping":
             if not self._authorized():
                 return self._send(401, {"ok": False, "error": "Wrong or missing key"})
