@@ -1088,7 +1088,7 @@ def print_batch_improved(batchDict, order_ids):
                             break
                         if not printer_mgr.set(align='left', font='a', bold=False, underline=0, width=1, height=1,
                                                density=8, invert=False, smooth=False, flip=False,
-                                               double_width=False, double_height=False, custom_size=False):
+                                               double_width=False, double_height=False, custom_size=True):
                             success = False
                             break
                         if not printer_mgr.text("{:.2f}".format(item["total_item_price"]).rjust(8) + "\n"):
@@ -1480,7 +1480,7 @@ def print_ticket_improved(row, batchDict):
                                 break
                             if not printer_mgr.set(align='left', font='a', bold=False, underline=0, width=1, height=1,
                                                    density=8, invert=False, smooth=False, flip=False,
-                                                   double_width=False, double_height=False, custom_size=False):
+                                                   double_width=False, double_height=False, custom_size=True):
                                 success = False
                                 break
                             if not printer_mgr.text("{:.2f}".format(item["total_item_price"]).rjust(8) + "\n"):
@@ -1532,7 +1532,7 @@ def print_ticket_improved(row, batchDict):
                             break
                         if not printer_mgr.set(align='left', font='a', bold=False, underline=0, width=1, height=1,
                                                density=8, invert=False, smooth=False, flip=False,
-                                               double_width=False, double_height=False, custom_size=False):
+                                               double_width=False, double_height=False, custom_size=True):
                             success = False
                             break
                         if not printer_mgr.text("{:.2f}".format(item["total_item_price"]).rjust(8) + "\n"):
