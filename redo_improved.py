@@ -18,6 +18,7 @@ import mysql.connector
 import myConst
 import local_secrets
 import menuPOS
+import scan_core
 from PIL import Image, ImageDraw, ImageFont
 from collections import OrderedDict
 import qrcode
@@ -891,97 +892,8 @@ class ScanInputThread(threading.Thread):
                 print(f"[Scanner] Error: {e}")
     
     def _mark_order_scanned(self, order_id):
-        """Insert order into scanned table to trigger ready flow."""
-        connection = None
-        order_type = None
-        try:
-            connection = mysql.connector.connect(**myConst.mysqlconfig)
-            cursor = connection.cursor(dictionary=True)
-            
-            sql_query = ("INSERT INTO " + myConst.mysql_scanned_table + 
-                        " (id, location) VALUES (%s, %s) "
-                        "ON DUPLICATE KEY UPDATE location=VALUES(location)")
-            cursor.execute(sql_query, (order_id, self.location))
-            connection.commit()
-            
-            # Check if this is a delivery order
-            cursor.execute(
-                "SELECT type FROM " + myConst.mysql_orders_table + " WHERE id = %s",
-                (order_id,)
-            )
-            row = cursor.fetchone()
-            if row:
-                order_type = str(row.get("type", "pickup")).lower()
-            
-            loc_display = f" at '{self.location}'" if self.location else ""
-            type_display = " [DELIVERY]" if order_type == "delivery" else ""
-            now_str = datetime.datetime.now().strftime("%-I:%M:%S %p")
-            print(f"[Scanner] Order #{order_id}{type_display} marked READY{loc_display} ({now_str})")
-            
-        except mysql.connector.Error as error:
-            print(f"[Scanner] MySQL error for order #{order_id}: {error}")
-        except Exception as e:
-            print(f"[Scanner] Error for order #{order_id}: {e}")
-        finally:
-            if connection and connection.is_connected():
-                cursor.close()
-                connection.close()
-        
-        # Notify Shipday for delivery orders
-        if order_type == "delivery":
-            self._notify_shipday_ready(order_id)
-    
-    def _notify_shipday_ready(self, order_id):
-        """
-        Notify Shipday that a delivery order is ready for driver pickup.
-        
-        Steps:
-          1. GET /orders/{orderNumber} to find Shipday's internal orderId
-          2. PUT /orders/{orderId}/meta to mark ready for pickup
-        """
-        if not myConst.shipday_api_key:
-            return
-        
-        try:
-            headers = {
-                "Authorization": f"Basic {myConst.shipday_api_key}",
-                "Accept": "application/json",
-                "Content-Type": "application/json"
-            }
-            
-            # Step 1: Look up Shipday orderId using GloriaFood order number
-            lookup_url = f"https://api.shipday.com/orders/{order_id}"
-            resp = requests.get(lookup_url, headers=headers, timeout=10)
-            
-            if resp.status_code != 200:
-                print(f"[Scanner][Shipday] Could not find order #{order_id} in Shipday (HTTP {resp.status_code})")
-                return
-            
-            data = resp.json()
-            if isinstance(data, list):
-                if len(data) == 0:
-                    print(f"[Scanner][Shipday] Order #{order_id} not found in Shipday")
-                    return
-                data = data[0]
-            
-            shipday_order_id = data.get("orderId")
-            if not shipday_order_id:
-                print(f"[Scanner][Shipday] No orderId in Shipday response for #{order_id}")
-                return
-            
-            # Step 2: Mark ready for pickup
-            ready_url = f"https://api.shipday.com/orders/{shipday_order_id}/meta"
-            ready_resp = requests.put(ready_url, headers=headers, json={}, timeout=10)
-            
-            if ready_resp.status_code in [200, 202]:
-                print(f"[Scanner][Shipday] Order #{order_id} marked READY FOR PICKUP in Shipday")
-            else:
-                print(f"[Scanner][Shipday] Ready-to-pickup failed for #{order_id} (HTTP {ready_resp.status_code}: {ready_resp.text[:200]})")
-        
-        except requests.exceptions.Timeout:
-            print(f"[Scanner][Shipday] Timeout notifying Shipday for order #{order_id}")
-        except Exception as e:
-            print(f"[Scanner][Shipday] Error notifying Shipday for order #{order_id}: {e}")
+        """Insert order into scanned table to trigger ready flow (see scan_core.py)."""
+        scan_core.mark_order_scanned(order_id, self.location)
 
 
 url_gloriafood = "https://pos.globalfoodsoft.com/pos/order/pop"

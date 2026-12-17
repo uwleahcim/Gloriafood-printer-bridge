@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#111">
+<title>Order Scanner</title>
+<style>
+  :root { --ok:#1fa64a; --warn:#d98b00; --bad:#d23b3b; --bg:#111; --panel:#1d1d1f; --text:#f2f2f2; --muted:#9a9a9f; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; background:var(--bg); color:var(--text);
+    font:16px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  main { max-width:560px; margin:0 auto; padding:12px 12px calc(16px + env(safe-area-inset-bottom)); }
+  header { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:10px; }
+  h1 { font-size:20px; margin:0; }
+  #conn { font-size:13px; color:var(--muted); }
+  #conn.ok::before { content:"● "; color:var(--ok); }
+  #conn.bad::before { content:"● "; color:var(--bad); }
+  .loc { display:flex; gap:8px; align-items:center; background:var(--panel); border-radius:12px; padding:10px 12px; margin-bottom:10px; }
+  .loc label { color:var(--muted); font-size:14px; white-space:nowrap; }
+  .loc input { flex:1; min-width:0; font-size:18px; background:transparent; border:0; color:var(--text); outline:none; }
+  #viewport { position:relative; width:100%; aspect-ratio:3/4; max-height:62vh; background:#000; border-radius:14px; overflow:hidden; }
+  video { width:100%; height:100%; object-fit:cover; display:block; }
+  #frame { position:absolute; inset:18% 14%; border:3px solid rgba(255,255,255,.75); border-radius:14px; pointer-events:none; }
+  #start { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:10px;
+    background:#000; color:var(--text); border:0; font-size:22px; font-weight:600; width:100%; }
+  #start small { font-size:14px; font-weight:400; color:var(--muted); padding:0 24px; text-align:center; }
+  #flash { position:absolute; inset:0; display:none; flex-direction:column; align-items:center; justify-content:center;
+    text-align:center; padding:16px; font-weight:700; }
+  #flash.show { display:flex; }
+  #flash.ok { background:rgba(31,166,74,.92); }
+  #flash.warn { background:rgba(217,139,0,.94); }
+  #flash.bad { background:rgba(210,59,59,.94); }
+  #flash .big { font-size:40px; }
+  #flash .small { font-size:18px; font-weight:500; margin-top:6px; }
+  .manual { display:flex; gap:8px; margin-top:10px; }
+  .manual input { flex:1; min-width:0; font-size:20px; padding:12px; border-radius:12px; border:0; background:var(--panel); color:var(--text); }
+  button.primary { font-size:18px; font-weight:600; padding:12px 16px; border-radius:12px; border:0; background:var(--ok); color:#fff; }
+  button.primary:disabled { opacity:.5; }
+  h2 { font-size:14px; color:var(--muted); font-weight:600; margin:16px 0 6px; text-transform:uppercase; letter-spacing:.04em; }
+  ul { list-style:none; margin:0; padding:0; }
+  li { display:flex; justify-content:space-between; gap:8px; background:var(--panel); border-radius:10px; padding:10px 12px; margin-bottom:6px; }
+  li .id { font-weight:600; font-variant-numeric:tabular-nums; }
+  li .meta { color:var(--muted); font-size:14px; text-align:right; }
+  li.bad .meta { color:#ff8a8a; }
+  li.warn .meta { color:#ffc766; }
+  #keyhelp { display:none; background:#3a1d1d; border-radius:12px; padding:12px; margin-bottom:10px; }
+  #dry { display:none; background:#3a2d10; color:#ffc766; border-radius:12px; padding:8px 12px; margin-bottom:10px; font-size:14px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Order Scanner</h1>
+    <span id="conn">Connecting…</span>
+  </header>
+
+  <div id="keyhelp">This phone doesn't have the scanner key. Open the link shown in the scanner's Terminal window on the computer (or scan its QR code) to set it up.</div>
+  <div id="dry">Test mode: scans are not saved and customers are not notified.</div>
+
+  <div class="loc">
+    <label for="location">Location</label>
+    <input id="location" placeholder="e.g. counter" autocomplete="off" autocapitalize="none" maxlength="40">
+  </div>
+
+  <div id="viewport">
+    <video id="video" playsinline muted></video>
+    <div id="frame"></div>
+    <button id="start" type="button">Tap to start camera<small>Point the camera at the QR code on the order ticket.</small></button>
+    <div id="flash"><div class="big" id="flashBig"></div><div class="small" id="flashSmall"></div></div>
+  </div>
+
+  <form class="manual" id="manual" autocomplete="off">
+    <input id="manualId" inputmode="numeric" pattern="[0-9]*" placeholder="Or type order #">
+    <button class="primary" id="manualBtn" type="submit">Ready</button>
+  </form>
+
+  <h2>Recent</h2>
+  <ul id="recent"></ul>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  // ---- Key: comes in the link as #k=..., remembered on this phone --------
+  const hashKey = new URLSearchParams(location.hash.slice(1)).get("k");
+  if (hashKey) {
+    localStorage.setItem("scanKey", hashKey);
+    history.replaceState(null, "", location.pathname);
+  }
+  const key = localStorage.getItem("scanKey") || "";
+
+  const $ = (id) => document.getElementById(id);
+  const conn = $("conn"), video = $("video"), startBtn = $("start");
+  const flash = $("flash"), flashBig = $("flashBig"), flashSmall = $("flashSmall");
+  const locInput = $("location"), recent = $("recent");
+
+  locInput.value = localStorage.getItem("scanLocation") || "";
+  locInput.addEventListener("input", () => localStorage.setItem("scanLocation", locInput.value.trim()));
+
+  // ---- Connection check -------------------------------------------------
+  async function ping() {
+    try {
+      const r = await fetch("/api/ping", { headers: { "X-Scan-Key": key }, cache: "no-store" });
+      if (r.status === 401) {
+        conn.textContent = "No key"; conn.className = "bad"; $("keyhelp").style.display = "block";
+        return;
+      }
+      const j = await r.json();
+      conn.textContent = "Connected"; conn.className = "ok"; $("keyhelp").style.display = "none";
+      $("dry").style.display = j.dry_run ? "block" : "none";
+    } catch (e) {
+      conn.textContent = "Offline"; conn.className = "bad";
+    }
+  }
+  ping();
+  setInterval(ping, 15000);
+
+  // ---- Feedback -----------------------------------------------------------
+  let audioCtx = null;
+  function beep(ok) {
+    try {
+      audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+      const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.frequency.value = ok ? 1200 : 300;
+      g.gain.value = 0.15;
+      o.connect(g); g.connect(audioCtx.destination);
+      o.start(); o.stop(audioCtx.currentTime + (ok ? 0.12 : 0.4));
+    } catch (e) {}
+    if (navigator.vibrate) navigator.vibrate(ok ? 80 : [200, 80, 200]);
+  }
+
+  let flashTimer = null;
+  function showFlash(kind, big, small, ms) {
+    flash.className = "show " + kind;
+    flashBig.textContent = big;
+    flashSmall.textContent = small || "";
+    clearTimeout(flashTimer);
+    flashTimer = setTimeout(() => { flash.className = ""; }, ms || 1400);
+  }
+
+  function addRecent(kind, id, meta) {
+    const li = document.createElement("li");
+    li.className = kind;
+    const a = document.createElement("span"); a.className = "id"; a.textContent = "#" + id;
+    const b = document.createElement("span"); b.className = "meta"; b.textContent = meta;
+    li.append(a, b);
+    recent.prepend(li);
+    while (recent.children.length > 15) recent.lastChild.remove();
+  }
+
+  // ---- Send a scan --------------------------------------------------------
+  let busy = false;
+  async function handleCode(raw) {
+    const code = String(raw).trim();
+    if (!code) return;
+    if (!/^\d+$/.test(code)) {
+      // Same as the USB scanner: a word sets the location
+      locInput.value = code.slice(0, 40);
+      localStorage.setItem("scanLocation", locInput.value);
+      beep(true);
+      showFlash("ok", "Location", locInput.value);
+      return;
+    }
+    if (busy) return;
+    busy = true;
+    const time = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    try {
+      const r = await fetch("/api/scan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Scan-Key": key },
+        body: JSON.stringify({ code, location: locInput.value.trim() })
+      });
+      const j = await r.json().catch(() => ({}));
+      if (r.ok && j.ok) {
+        const delivery = j.type === "delivery";
+        let detail = delivery ? "Delivery" : "Ready";
+        if (j.shipday) detail += " · " + j.shipday;
+        if (j.dry_run) detail = "Test only, not saved";
+        if (!j.found && !j.dry_run) {
+          beep(false);
+          showFlash("warn", "#" + code, "Marked ready, but this order number wasn't found. Check the ticket.", 2600);
+          addRecent("warn", code, time + " · not found");
+        } else {
+          beep(true);
+          showFlash("ok", "✓ #" + code, detail);
+          addRecent("", code, time + " · " + detail);
+        }
+      } else {
+        beep(false);
+        const msg = r.status === 401 ? "This phone needs the scanner key" : (j.error || "Failed (HTTP " + r.status + ")");
+        showFlash("bad", "#" + code, msg, 3000);
+        addRecent("bad", code, time + " · failed");
+      }
+    } catch (e) {
+      beep(false);
+      showFlash("bad", "#" + code, "Can't reach the scanner computer", 3000);
+      addRecent("bad", code, time + " · offline");
+    } finally {
+      busy = false;
+    }
+  }
+
+  $("manual").addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const v = $("manualId").value.trim();
+    $("manualId").value = "";
+    $("manualId").blur();
+    handleCode(v);
+  });
+
+  // ---- Camera + QR decoding ----------------------------------------------
+  const canvas = document.createElement("canvas");
+  const ctx2d = canvas.getContext("2d", { willReadFrequently: true });
+  let detector = null;
+  let lastCode = "", lastAt = 0;
+  let wakeLock = null;
+
+  async function setupDetector() {
+    if ("BarcodeDetector" in window) {
+      try {
+        const formats = await BarcodeDetector.getSupportedFormats();
+        if (formats.includes("qr_code")) detector = new BarcodeDetector({ formats: ["qr_code"] });
+      } catch (e) {}
+    }
+  }
+
+  async function decodeFrame() {
+    if (video.readyState < 2) return null;
+    if (detector) {
+      try {
+        const codes = await detector.detect(video);
+        return codes.length ? codes[0].rawValue : null;
+      } catch (e) { detector = null; }
+    }
+    if (typeof jsQR !== "function") return null;
+    const scale = Math.min(1, 720 / Math.max(video.videoWidth, video.videoHeight));
+    canvas.width = Math.round(video.videoWidth * scale);
+    canvas.height = Math.round(video.videoHeight * scale);
+    ctx2d.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const img = ctx2d.getImageData(0, 0, canvas.width, canvas.height);
+    const res = jsQR(img.data, img.width, img.height, { inversionAttempts: "dontInvert" });
+    return res ? res.data : null;
+  }
+
+  async function loop() {
+    try {
+      if (!busy && !flash.classList.contains("show")) {
+        const code = await decodeFrame();
+        const now = Date.now();
+        if (code && (code !== lastCode || now - lastAt > 5000)) {
+          lastCode = code; lastAt = now;
+          await handleCode(code);
+        } else if (code) {
+          lastAt = now; // still looking at the same ticket
+        }
+      }
+    } catch (e) {}
+    setTimeout(loop, 150);
+  }
+
+  async function keepAwake() {
+    try { if ("wakeLock" in navigator) wakeLock = await navigator.wakeLock.request("screen"); } catch (e) {}
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && video.srcObject) keepAwake();
+  });
+
+  startBtn.addEventListener("click", async () => {
+    // Unlock audio on the tap so beeps work later (iOS)
+    try { audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); audioCtx.resume(); } catch (e) {}
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      startBtn.innerHTML = "Camera not available<small>Open this page with https:// in Safari or Chrome. You can still type order numbers below.</small>";
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 960 } },
+        audio: false
+      });
+      video.srcObject = stream;
+      await video.play();
+      startBtn.style.display = "none";
+      await setupDetector();
+      keepAwake();
+      loop();
+    } catch (e) {
+      startBtn.innerHTML = "Camera blocked<small>Allow camera access for this page in the browser settings, then reload. You can still type order numbers below.</small>";
+    }
+  });
+})();
+</script>
+</body>
+</html>
