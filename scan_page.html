@@ -118,6 +118,8 @@
   const flash = $("flash"), flashBig = $("flashBig"), flashSmall = $("flashSmall");
   const locInput = $("location"), recent = $("recent");
 
+  // A link is never a location (e.g. the setup QR code scanned by mistake)
+  if (/:\/\//.test(localStorage.getItem("scanLocation") || "")) localStorage.removeItem("scanLocation");
   locInput.value = localStorage.getItem("scanLocation") || "";
   locInput.addEventListener("input", () => localStorage.setItem("scanLocation", locInput.value.trim()));
 
@@ -181,6 +183,12 @@
   async function handleCode(raw) {
     const code = String(raw).trim();
     if (!code) return;
+    if (/:\/\//.test(code)) {
+      // A web link (like the scanner's own setup QR code), not a ticket
+      beep(false);
+      showFlash("bad", "Not a ticket", "That's a link, not an order ticket", 1800);
+      return;
+    }
     if (!/^\d+$/.test(code) && !/^DOS-\d+$/i.test(code)) {
       // Same as the USB scanner: a word sets the location
       locInput.value = code.slice(0, 40);
@@ -376,8 +384,8 @@
         "<li>Come back here and reload.</li>"
       : isAndroid
       ? "<li>Tap <b style='display:inline'>Download certificate</b>.</li>" +
-        "<li>Open Settings and search for <i>CA certificate</i>, tap Install anyway, and pick the downloaded <i>china-sky-scanner.crt</i>.</li>" +
-        "<li>Come back here and reload.</li>"
+        "<li>Open the phone's Settings app and search for <i>CA certificate</i>. Tap it, tap <i>Install anyway</i>, and pick <i>china-sky-scanner.crt</i> from Downloads.</li>" +
+        "<li>Close this tab, open the scanner link again, and tap <i>Install app</i>.</li>"
       : "<li>Download the certificate and add it to this device's trusted certificates, then reload.</li>";
     showInstall("<b>Install as an app: step 1 of 2</b>This phone doesn't trust the scanner computer yet, so the app can't be installed." +
       "<ol>" + steps + "</ol><div class='row'><a href='/ca.crt'>Download certificate</a>" +
@@ -407,7 +415,14 @@
 
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("/sw.js").then(() => {
-      if (!installed) addSteps();
+      if (installed) return;
+      if (isAndroid) {
+        // Chrome only offers to install once it trusts the certificate:
+        // no offer after a few seconds means step 1 isn't done yet.
+        setTimeout(() => { if (!installEvent) trustSteps(); }, 3000);
+      } else {
+        addSteps();
+      }
     }).catch(() => {
       // Fails when the phone doesn't trust the certificate
       if (!installed) trustSteps();
