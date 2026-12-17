@@ -1932,7 +1932,12 @@ def poll_api():
     return polled_data
 
 
-def send_order_sms(order):
+def send_order_sms(order, send_ready_email=True):
+    """Text (and for 'ready', email) the customer about the order's status.
+
+    send_ready_email: False skips the 'ready' email, so a ticket scanned again
+    re-sends only the text (see scanned_orders).
+    """
     print("sms order status: " + order['status'])
     if order_codes.is_dos_order_id(order['id']):
         return send_dos_ready_sms(order)
@@ -1968,7 +1973,13 @@ def send_order_sms(order):
         subject = "China Sky Order #: " + str(order['id']) + (" - Out for Delivery" if is_delivery else " is Ready")
         body = "Dear " + order['client_first_name'] + ",<br><br>" + "Your China Sky order #: " + str(order["id"]) + " " + ready_action + ".<br><br>" + ready_instruction + "<br><br>Thank you<br><br>Check Order Status: " + '<a href="https://www.chinaskywinchester.com/status.php?orderid=' + str(order['id']) + '">https://www.chinaskywinchester.com/status.php</a>'
         recipients = [order['client_email']]
-        send_email(subject, body, sender, recipients, password)
+        if send_ready_email and order.get('client_email'):
+            try:
+                send_email(subject, body, sender, recipients, password)
+            except Exception as e:
+                print(f"ready email for order #{order['id']} failed: {e}")
+        else:
+            print(f"ready email for order #{order['id']} already sent, text only")
         message = client.messages.create(
             body=order["client_first_name"].capitalize() + " " + order["client_last_name"].capitalize() + ",\n\n" + "Your China Sky order #: " + str(order["id"]) + " " + ready_action + ".\n\n" + ready_instruction + "\n\nThank you\n\nCheck Order Status: \nhttps://www.chinaskywinchester.com/status.php?orderid=" + str(order['id']),
             from_=chinasky_number,
@@ -2022,6 +2033,11 @@ def send_dos_ready_sms(order):
     time.sleep(1)
 
 
+# A ticket scanned again re-texts the customer only if the last "ready" text
+# is older than this. The "ready" email is sent only once.
+READY_SMS_REPEAT_MINUTES = 7
+
+
 def scanned_orders():
     rows = []
     connection = mysql.connector.connect(**myConst.mysqlconfig)
@@ -2071,12 +2087,20 @@ def scanned_orders():
         cursor = connection.cursor(dictionary=True)
         sms_send_flag = 0
         try:
-            sql_select_query = "SELECT * FROM " + myConst.mysql_orders_table + " WHERE id = %s AND ((DATE_ADD(scan_time, INTERVAL 3 MINUTE) < UTC_TIMESTAMP()) OR scan_time IS NULL)"
-            cursor.execute(sql_select_query, (row['id'],))
+            # scan_time = when the last "ready" text went out (NULL = never).
+            # Text again only if the last one is over READY_SMS_REPEAT_MINUTES
+            # old; the email goes only with the first text.
+            sql_select_query = ("SELECT * FROM " + myConst.mysql_orders_table +
+                                " WHERE id = %s AND (scan_time IS NULL OR"
+                                " DATE_ADD(scan_time, INTERVAL %s MINUTE) < UTC_TIMESTAMP())")
+            cursor.execute(sql_select_query, (row['id'], READY_SMS_REPEAT_MINUTES))
             smsrow = cursor.fetchone()
+            if smsrow is None:
+                print(f"Order #{row['id']} scanned again, ready text sent under "
+                      f"{READY_SMS_REPEAT_MINUTES} min ago, not resending")
             while smsrow is not None:
                 print(smsrow)
-                send_order_sms(smsrow)
+                send_order_sms(smsrow, send_ready_email=(smsrow.get('scan_time') is None))
                 sms_send_flag = 1
                 smsrow = cursor.fetchone()
         except mysql.connector.Error as error:

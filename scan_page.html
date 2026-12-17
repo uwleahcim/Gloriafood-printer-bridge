@@ -26,7 +26,7 @@
   #start { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:10px;
     background:#000; color:var(--text); border:0; font-size:22px; font-weight:600; width:100%; }
   #start small { font-size:14px; font-weight:400; color:var(--muted); padding:0 24px; text-align:center; }
-  #flash { position:absolute; inset:0; display:none; flex-direction:column; align-items:center; justify-content:center;
+  #flash { position:absolute; left:0; right:0; bottom:0; min-height:38%; pointer-events:none; display:none; flex-direction:column; align-items:center; justify-content:center;
     text-align:center; padding:16px; font-weight:700; }
   #flash.show { display:flex; }
   #flash.ok { background:rgba(31,166,74,.92); }
@@ -153,7 +153,11 @@
   }
 
   // ---- Send a scan --------------------------------------------------------
-  let busy = false;
+  // Scanning never pauses. A code seen in the last COOLDOWN_MS is skipped, so a
+  // ticket left in front of the camera is sent once, not over and over.
+  const COOLDOWN_MS = 8000;
+  const lastSeen = new Map();   // code -> last time it was in view
+  const inFlight = new Set();   // codes being sent right now
   async function handleCode(raw) {
     const code = String(raw).trim();
     if (!code) return;
@@ -165,8 +169,8 @@
       showFlash("ok", "Location", locInput.value);
       return;
     }
-    if (busy) return;
-    busy = true;
+    if (inFlight.has(code)) return;
+    inFlight.add(code);
     const time = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
     try {
       const r = await fetch("/api/scan", {
@@ -200,8 +204,18 @@
       showFlash("bad", "#" + code, "Can't reach the scanner computer", 3000);
       addRecent("bad", code, time + " · offline");
     } finally {
-      busy = false;
+      inFlight.delete(code);
     }
+  }
+
+  function seenFromCamera(code) {
+    if (!code) return;
+    const now = Date.now();
+    const prev = lastSeen.get(code) || 0;
+    lastSeen.set(code, now); // still in view: keep the cooldown going
+    for (const [c, t] of lastSeen) if (now - t > 60000) lastSeen.delete(c);
+    if (now - prev < COOLDOWN_MS) return;
+    handleCode(code);
   }
 
   $("manual").addEventListener("submit", (ev) => {
@@ -216,8 +230,9 @@
   const canvas = document.createElement("canvas");
   const ctx2d = canvas.getContext("2d", { willReadFrequently: true });
   let detector = null;
-  let lastCode = "", lastAt = 0;
   let wakeLock = null;
+  let stream = null;
+  let starting = false;
 
   async function setupDetector() {
     if ("BarcodeDetector" in window) {
@@ -229,68 +244,86 @@
   }
 
   async function decodeFrame() {
-    if (video.readyState < 2) return null;
+    if (video.readyState < 2 || !video.videoWidth) return [];
     if (detector) {
       try {
         const codes = await detector.detect(video);
-        return codes.length ? codes[0].rawValue : null;
+        return codes.map((c) => c.rawValue).filter(Boolean);
       } catch (e) { detector = null; }
     }
-    if (typeof jsQR !== "function") return null;
+    if (typeof jsQR !== "function") return [];
     const scale = Math.min(1, 720 / Math.max(video.videoWidth, video.videoHeight));
     canvas.width = Math.round(video.videoWidth * scale);
     canvas.height = Math.round(video.videoHeight * scale);
     ctx2d.drawImage(video, 0, 0, canvas.width, canvas.height);
     const img = ctx2d.getImageData(0, 0, canvas.width, canvas.height);
     const res = jsQR(img.data, img.width, img.height, { inversionAttempts: "dontInvert" });
-    return res ? res.data : null;
+    return res && res.data ? [res.data] : [];
   }
 
   async function loop() {
     try {
-      if (!busy && !flash.classList.contains("show")) {
-        const code = await decodeFrame();
-        const now = Date.now();
-        if (code && (code !== lastCode || now - lastAt > 5000)) {
-          lastCode = code; lastAt = now;
-          await handleCode(code);
-        } else if (code) {
-          lastAt = now; // still looking at the same ticket
-        }
-      }
+      const codes = await decodeFrame();
+      for (const c of codes) seenFromCamera(String(c).trim());
     } catch (e) {}
-    setTimeout(loop, 150);
+    setTimeout(loop, 120);
   }
 
   async function keepAwake() {
     try { if ("wakeLock" in navigator) wakeLock = await navigator.wakeLock.request("screen"); } catch (e) {}
   }
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && video.srcObject) keepAwake();
-  });
 
-  startBtn.addEventListener("click", async () => {
-    // Unlock audio on the tap so beeps work later (iOS)
-    try { audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); audioCtx.resume(); } catch (e) {}
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      startBtn.innerHTML = "Camera not available<small>Open this page with https:// in Safari or Chrome. You can still type order numbers below.</small>";
-      return;
-    }
+  function cameraAlive() {
+    return stream && stream.getVideoTracks().some((t) => t.readyState === "live");
+  }
+
+  async function startCamera(fromTap) {
+    if (starting) return;
+    starting = true;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 960 } },
-        audio: false
-      });
-      video.srcObject = stream;
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        startBtn.innerHTML = "Camera not available<small>Open this page with https:// in Safari or Chrome. You can still type order numbers below.</small>";
+        return;
+      }
+      if (!cameraAlive()) {
+        if (stream) stream.getTracks().forEach((t) => t.stop());
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 960 } },
+          audio: false
+        });
+        video.srcObject = stream;
+      }
       await video.play();
       startBtn.style.display = "none";
-      await setupDetector();
+      localStorage.setItem("scanCameraOn", "1");
       keepAwake();
-      loop();
     } catch (e) {
-      startBtn.innerHTML = "Camera blocked<small>Allow camera access for this page in the browser settings, then reload. You can still type order numbers below.</small>";
+      startBtn.style.display = "";
+      if (fromTap) startBtn.innerHTML = "Camera blocked<small>Allow camera access for this page in the browser settings, then reload. You can still type order numbers below.</small>";
+    } finally {
+      starting = false;
     }
+  }
+
+  // Keep the camera running: phones pause or end it when the screen locks or
+  // the page goes to the background, so bring it back once it's visible again.
+  function cameraWanted() {
+    return document.visibilityState === "visible" && localStorage.getItem("scanCameraOn") === "1";
+  }
+  setInterval(() => {
+    if (cameraWanted() && (!cameraAlive() || video.paused)) startCamera(false);
+  }, 2000);
+  document.addEventListener("visibilitychange", () => { if (cameraWanted()) startCamera(false); });
+
+  startBtn.addEventListener("click", () => {
+    // Unlock audio on the tap so beeps work later (iOS)
+    try { audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); audioCtx.resume(); } catch (e) {}
+    startCamera(true);
   });
+
+  setupDetector().then(loop);
+  // The camera was on last time: start it again without a tap
+  if (localStorage.getItem("scanCameraOn") === "1") startCamera(false);
 })();
 </script>
 </body>
