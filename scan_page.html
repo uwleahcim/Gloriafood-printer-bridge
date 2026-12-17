@@ -157,7 +157,7 @@
   async function handleCode(raw) {
     const code = String(raw).trim();
     if (!code) return;
-    if (!/^\d+$/.test(code)) {
+    if (!/^\d+$/.test(code) && !/^DOS-\d+$/i.test(code)) {
       // Same as the USB scanner: a word sets the location
       locInput.value = code.slice(0, 40);
       localStorage.setItem("scanLocation", locInput.value);

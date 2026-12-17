@@ -22,8 +22,10 @@ restaurantID = {
     419971: "PreOrder",
     604481: "PreOrder",
     653886: "Test",
-    1: "Phone"
+    1: "Phone",
+    2: "DOS"
 }
+DOS_RESTAURANT_ID = 2   # orders uploaded from the DOS POS (dos_orders.py), never printed here
 
 # ============================================================================
 # RESTAURANT LOCATION (27 Converse Pl, Winchester, MA 01890)

@@ -18,6 +18,7 @@ import mysql.connector
 import requests
 
 import myConst
+import order_codes
 
 
 def mark_order_scanned(order_id, location="", log_prefix="[Scanner]"):
@@ -76,8 +77,8 @@ def mark_order_scanned(order_id, location="", log_prefix="[Scanner]"):
                 cursor.close()
             connection.close()
 
-    # Notify Shipday for delivery orders
-    if result["type"] == "delivery":
+    # Notify Shipday for delivery orders (Shipday does not know DOS POS orders)
+    if result["type"] == "delivery" and not order_codes.is_dos_order_id(order_id):
         result["shipday"] = notify_shipday_ready(order_id, log_prefix=log_prefix)
 
     return result

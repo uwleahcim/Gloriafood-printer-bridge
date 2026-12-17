@@ -19,6 +19,8 @@ import myConst
 import local_secrets
 import menuPOS
 import scan_core
+import order_codes
+import dos_orders
 from PIL import Image, ImageDraw, ImageFont
 from collections import OrderedDict
 import qrcode
@@ -856,7 +858,7 @@ class ScanInputThread(threading.Thread):
     
     For delivery orders, also calls Shipday's Ready to Pickup API.
     
-    - Numeric input -> order ID, insert into scanned table with current location
+    - Numeric input or DOS-YYMMDD### -> order ID, insert into scanned table with current location
     - Non-numeric input -> set as the current location string
     """
     
@@ -877,10 +879,12 @@ class ScanInputThread(threading.Thread):
                 if not line:
                     continue
                 
-                try:
-                    order_id = int(line)
+                order_id = order_codes.parse_scan_code(line)
+                if order_id is not None:
                     self._mark_order_scanned(order_id)
-                except ValueError:
+                elif order_codes.looks_like_order_code(line):
+                    print(f"[Scanner] '{line}' is not a valid order code, ignored")
+                else:
                     self.location = line
                     print(f"[Scanner] Location set to: '{self.location}'")
             
@@ -1930,6 +1934,8 @@ def poll_api():
 
 def send_order_sms(order):
     print("sms order status: " + order['status'])
+    if order_codes.is_dos_order_id(order['id']):
+        return send_dos_ready_sms(order)
     if order["fulfill_at"] is None:
         timeStr = 'ASAP'
         dateStr = 'today'
@@ -1987,6 +1993,33 @@ def send_order_sms(order):
             print(message.sid)
     except:
         print("error sms")
+
+
+def send_dos_ready_sms(order):
+    """Ready text for a DOS POS order: its daily number, no email, no GloriaFood wording."""
+    if order["status"] != 'ready':
+        return
+    number = order_codes.display_order_number(order['id'])
+    phone = order.get("client_phone") or ""
+    if not phone:
+        print(f"[DOS] order #{number} is ready but has no phone number, no text sent")
+        return
+    name = (order.get("client_first_name") or "").strip()
+    greeting = "" if not name or name.startswith("DOS #") or name.isdigit() else name.capitalize() + ",\n\n"
+    if str(order.get("type", "pickup")).lower() == "delivery":
+        line = "is on its way for delivery now.\n\nYour driver is en route"
+    else:
+        line = "is ready for pick up now.\n\nHave your order number or phone number ready"
+    try:
+        message = client.messages.create(
+            body=f"{greeting}Your China Sky order #: {number} {line}\n\nThank you",
+            from_=chinasky_number,
+            to=phone,
+        )
+        print(message.sid)
+    except Exception as e:
+        print(f"[DOS] text for order #{number} failed: {e}")
+    time.sleep(1)
 
 
 def scanned_orders():
@@ -2226,10 +2259,11 @@ def poll_shipday_deliveries():
         sql_select = """
             SELECT id, status, shipday_status, shipday_tracking_link FROM {} 
             WHERE type = 'delivery' 
+            AND restaurant_id <> {}
             AND status IN ('fired', 'ready')
             AND (shipday_status IS NULL OR shipday_status NOT IN ('DELIVERED', 'FAILED', 'INCOMPLETE'))
             AND fulfill_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 24 HOUR)
-        """.format(myConst.mysql_orders_table)
+        """.format(myConst.mysql_orders_table, myConst.DOS_RESTAURANT_ID)
         
         cursor.execute(sql_select)
         delivery_orders = cursor.fetchall()
@@ -2485,6 +2519,12 @@ Scan Input (replaces testScan.py):
                     send_order_sms(order)
             
             print("insert poll")
+            
+            # DOS POS takeout orders: database only, never printed here
+            try:
+                dos_orders.upload_dos_orders()
+            except Exception as e:
+                print(f"[DOS] upload error: {e}")
             
             write_heartbeat("opening_printers")
             

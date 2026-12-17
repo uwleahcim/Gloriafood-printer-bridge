@@ -41,6 +41,8 @@ import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import order_codes
+
 STATE_DIR = os.path.expanduser("~/.gloriafood-scanner")
 CERT_FILE = os.path.join(STATE_DIR, "cert.pem")
 KEY_FILE = os.path.join(STATE_DIR, "key.pem")
@@ -48,7 +50,6 @@ NAMES_FILE = os.path.join(STATE_DIR, "cert_names.txt")
 SECRET_FILE = os.path.join(STATE_DIR, "key")
 PAGE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scan_page.html")
 
-MAX_ORDER_ID_DIGITS = 12
 MAX_LOCATION_LEN = 40
 
 
@@ -218,9 +219,9 @@ class ScanHandler(BaseHTTPRequestHandler):
         except Exception:
             return self._send(400, {"ok": False, "error": "Bad request"})
 
-        if not code.isdigit() or len(code) > MAX_ORDER_ID_DIGITS:
+        order_id = order_codes.parse_scan_code(code)
+        if order_id is None:
             return self._send(400, {"ok": False, "error": f"'{code[:30]}' is not an order number"})
-        order_id = int(code)
 
         if self.dry_run:
             now_str = datetime.datetime.now().strftime("%-I:%M:%S %p")

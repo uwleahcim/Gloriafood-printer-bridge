@@ -8,3 +8,5 @@ gmail_app_password = ""
 twilio_account_sid = ""
 twilio_auth_token = ""
 gloriafood_restaurant_key = ""
+dos_feed_url = ""               # DOS POS bridge feed, e.g. http://10.27.1.81:8099/dos-orders; empty = off
+dos_feed_key = ""               # same value as feed_key in the bridge's bridge.conf
