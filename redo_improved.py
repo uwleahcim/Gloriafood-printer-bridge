@@ -1880,6 +1880,9 @@ def convert_into_mysql_type(orderdata, desc):
     elif type(orderdata) == bool:
         return int(orderdata)
     elif mysql.connector.FieldType.get_info(desc[1]) == 'DATETIME':
+        # Python < 3.11 fromisoformat() rejects a trailing 'Z' (GloriaFood sends UTC as ...Z)
+        if isinstance(orderdata, str) and orderdata.endswith('Z'):
+            orderdata = orderdata[:-1] + '+00:00'
         return datetime.datetime.fromisoformat(orderdata)
     else:
         pass
