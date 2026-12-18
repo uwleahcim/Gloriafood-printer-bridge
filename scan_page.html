@@ -37,6 +37,10 @@
   .loc input { flex:1; min-width:0; font-size:18px; background:transparent; border:0; color:var(--text); outline:none; }
   #viewport { position:relative; width:100%; aspect-ratio:3/4; max-height:62vh; background:#000; border-radius:14px; overflow:hidden; }
   video { width:100%; height:100%; object-fit:cover; display:block; }
+  #overlay { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }
+  #torch { position:absolute; top:10px; right:10px; display:none; font-size:15px; font-weight:600; padding:8px 12px;
+    border-radius:999px; border:0; background:rgba(0,0,0,.55); color:#fff; }
+  #torch.on { background:#ffd34d; color:#000; }
   #frame { position:absolute; inset:18% 14%; border:3px solid rgba(255,255,255,.75); border-radius:14px; pointer-events:none; }
   #start { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:10px;
     background:#000; color:var(--text); border:0; font-size:22px; font-weight:600; width:100%; }
@@ -83,6 +87,8 @@
   <div id="viewport">
     <video id="video" playsinline muted></video>
     <div id="frame"></div>
+    <canvas id="overlay"></canvas>
+    <button id="torch" type="button">Light</button>
     <button id="start" type="button">Tap to start camera<small>Point the camera at the QR code on the order ticket.</small></button>
     <div id="flash"><div class="big" id="flashBig"></div><div class="small" id="flashSmall"></div></div>
   </div>
@@ -96,7 +102,6 @@
   <ul id="recent"></ul>
 </main>
 
-<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
 <script>
 (function () {
   "use strict";
@@ -255,12 +260,82 @@
   });
 
   // ---- Camera + QR decoding ----------------------------------------------
-  const canvas = document.createElement("canvas");
-  const ctx2d = canvas.getContext("2d", { willReadFrequently: true });
+  // ZXing-C++ (WebAssembly) decodes in background workers, so the screen never
+  // stutters and two frames are read at once on most phones. Frames rotate
+  // through three passes, which together handle dim, noisy and small codes:
+  //   fast:   whole frame, quick settings
+  //   crop:   middle of the frame at full detail, brightened (tickets held further away)
+  //   boost:  whole frame brightened and contrast-stretched, then the
+  //           slower, more thorough settings with noise filtering
+  //   stack:  the last 4 camera frames averaged together (halves the grain of
+  //           a dim picture while the phone is held still), then as boost
+  // Android's built-in detector (if present) runs alongside on every frame.
+  // Every pass looks for several QR codes at once.
+  const ZXING = "https://cdn.jsdelivr.net/npm/zxing-wasm@3.1.9/dist";
+  const WORKER_SRC = `
+    import { prepareZXingModule, readBarcodes } from "${ZXING}/es/reader/index.js";
+    prepareZXingModule({
+      overrides: { locateFile: (p, pre) => p.endsWith(".wasm") ? "${ZXING}/reader/zxing_reader.wasm" : pre + p },
+      fireImmediately: true
+    }).then(() => postMessage({ ready: true }), (e) => postMessage({ failed: String(e) }));
+    const base = { formats: ["QRCode"], tryInvert: false, maxNumberOfSymbols: 8 };
+    const OPTS = {
+      fast:  { ...base, tryHarder: false, tryRotate: false, tryDownscale: true },
+      crop:  { ...base, tryHarder: true,  tryRotate: false, tryDownscale: true, tryDenoise: true },
+      boost: { ...base, tryHarder: true,  tryRotate: true,  tryDownscale: true, tryDenoise: true },
+      stack: { ...base, tryHarder: true,  tryRotate: true,  tryDownscale: true, tryDenoise: true }
+    };
+    onmessage = async (e) => {
+      const m = e.data;
+      let codes = [];
+      try {
+        const res = await readBarcodes(new ImageData(new Uint8ClampedArray(m.buf), m.w, m.h), OPTS[m.pass]);
+        codes = res.filter((r) => r.isValid && r.text).map((r) => ({ text: r.text, pos: r.position }));
+      } catch (err) {}
+      postMessage({ id: m.id, codes });
+    };`;
+
+  const overlay = $("overlay"), octx = overlay.getContext("2d"), torchBtn = $("torch");
+  const PASSES = ["fast", "crop", "fast", "boost", "fast", "stack"];
+  let passIdx = 0;
+  const workers = [];
   let detector = null;
+  let fallbackJsQR = false;
   let wakeLock = null;
   let stream = null;
   let starting = false;
+
+  function startWorkers() {
+    const n = (navigator.hardwareConcurrency || 2) >= 4 ? 2 : 1;
+    let url;
+    try { url = URL.createObjectURL(new Blob([WORKER_SRC], { type: "text/javascript" })); }
+    catch (e) { return useJsQR(); }
+    for (let i = 0; i < n; i++) {
+      let w;
+      try { w = new Worker(url, { type: "module" }); } catch (e) { return useJsQR(); }
+      const slot = { w, ready: false, busy: false, job: null };
+      w.onmessage = (e) => {
+        const m = e.data;
+        if (m.ready) { slot.ready = true; return; }
+        if (m.failed) { slot.dead = true; if (workers.every((x) => x.dead)) useJsQR(); return; }
+        const job = slot.job;
+        slot.busy = false; slot.job = null;
+        if (job && m.codes.length) found(m.codes.map((c) => ({ text: c.text, pts: mapPts(c.pos, job) })));
+      };
+      w.onerror = () => { slot.dead = true; slot.busy = false; if (workers.every((x) => x.dead)) useJsQR(); };
+      workers.push(slot);
+    }
+    // No decoder after 10 s (old phone, or the internet is down): use jsQR
+    setTimeout(() => { if (!workers.some((x) => x.ready)) useJsQR(); }, 10000);
+  }
+
+  function useJsQR() {
+    if (fallbackJsQR) return;
+    fallbackJsQR = true;
+    const sc = document.createElement("script");
+    sc.src = "https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js";
+    document.head.appendChild(sc);
+  }
 
   async function setupDetector() {
     if ("BarcodeDetector" in window) {
@@ -271,31 +346,197 @@
     }
   }
 
-  async function decodeFrame() {
-    if (video.readyState < 2 || !video.videoWidth) return [];
-    if (detector) {
-      try {
-        const codes = await detector.detect(video);
-        return codes.map((c) => c.rawValue).filter(Boolean);
-      } catch (e) { detector = null; }
+  // Frame grabbing ----------------------------------------------------------
+  const grab = document.createElement("canvas");
+  const gctx = grab.getContext("2d", { willReadFrequently: true });
+
+  // Recent frames in gray, for the "stack" pass
+  const STACK = 4, SW = 960;
+  const sgrab = document.createElement("canvas");
+  const sctx = sgrab.getContext("2d", { willReadFrequently: true });
+  let stackFrames = [], stackW = 0, stackH = 0;
+  function rememberFrame() {
+    const vw = video.videoWidth, vh = video.videoHeight;
+    if (!vw) return;
+    const sc = Math.min(1, SW / Math.max(vw, vh));
+    const w = Math.round(vw * sc), h = Math.round(vh * sc);
+    if (w !== stackW || h !== stackH) { stackW = sgrab.width = w; stackH = sgrab.height = h; stackFrames = []; }
+    sctx.drawImage(video, 0, 0, w, h);
+    const d = sctx.getImageData(0, 0, w, h).data;
+    const g = stackFrames.length >= STACK ? stackFrames.shift() : new Uint8Array(w * h);
+    for (let i = 0, j = 0; j < g.length; i += 4, j++) g[j] = (d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8;
+    stackFrames.push(g);
+  }
+  function stackImage() {
+    const n = stackFrames.length, w = stackW, h = stackH;
+    const img = new ImageData(w, h), d = img.data;
+    for (let j = 0, i = 0; j < w * h; j++, i += 4) {
+      let sum = 0;
+      for (let k = 0; k < n; k++) sum += stackFrames[k][j];
+      d[i] = d[i + 1] = d[i + 2] = (sum / n) | 0; d[i + 3] = 255;
     }
-    if (typeof jsQR !== "function") return [];
-    const scale = Math.min(1, 720 / Math.max(video.videoWidth, video.videoHeight));
-    canvas.width = Math.round(video.videoWidth * scale);
-    canvas.height = Math.round(video.videoHeight * scale);
-    ctx2d.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const img = ctx2d.getImageData(0, 0, canvas.width, canvas.height);
-    const res = jsQR(img.data, img.width, img.height, { inversionAttempts: "dontInvert" });
-    return res && res.data ? [res.data] : [];
+    boostContrast(d);
+    return { img, sx: 0, sy: 0, scale: w / video.videoWidth };
   }
 
-  async function loop() {
-    try {
-      const codes = await decodeFrame();
-      for (const c of codes) seenFromCamera(String(c).trim());
-    } catch (e) {}
-    setTimeout(loop, 120);
+  function frameImage(pass) {
+    if (pass === "stack") return stackFrames.length >= 2 ? stackImage() : frameImage("boost");
+    const vw = video.videoWidth, vh = video.videoHeight;
+    let sx = 0, sy = 0, sw = vw, sh = vh, scale = Math.min(1, 1280 / Math.max(vw, vh));
+    if (pass === "crop") {
+      // middle 60% at full camera detail
+      sw = Math.round(vw * 0.6); sh = Math.round(vh * 0.6);
+      sx = Math.round((vw - sw) / 2); sy = Math.round((vh - sh) / 2);
+      scale = Math.min(1, 1100 / Math.max(sw, sh));
+    }
+    const w = Math.max(1, Math.round(sw * scale)), h = Math.max(1, Math.round(sh * scale));
+    if (grab.width !== w || grab.height !== h) { grab.width = w; grab.height = h; }
+    gctx.drawImage(video, sx, sy, sw, sh, 0, 0, w, h);
+    const img = gctx.getImageData(0, 0, w, h);
+    if (pass !== "fast") boostContrast(img.data);
+    return { img, sx, sy, scale };
   }
+
+  // Grayscale, then stretch the darkest 1% .. brightest 1% to full range with
+  // a gamma lift for the shadows: dim, washed-out codes get crisp edges.
+  function boostContrast(d) {
+    const hist = new Uint32Array(256);
+    const n = d.length >> 2;
+    for (let i = 0, j = 0; j < n; i += 4, j++) {
+      const y = (d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8;
+      d[i] = y; hist[y]++;
+    }
+    let lo = 0, hi = 255, acc = 0;
+    const cut = n * 0.01;
+    while (lo < 255 && (acc += hist[lo]) < cut) lo++;
+    acc = 0;
+    while (hi > 0 && (acc += hist[hi]) < cut) hi--;
+    if (hi - lo < 8) { hi = Math.min(255, lo + 8); }
+    const lut = new Uint8ClampedArray(256);
+    for (let v = 0; v < 256; v++) {
+      const t = Math.min(1, Math.max(0, (v - lo) / (hi - lo)));
+      lut[v] = Math.round(255 * Math.pow(t, 0.8));
+    }
+    for (let i = 0; i < d.length; i += 4) {
+      const y = lut[d[i]];
+      d[i] = d[i + 1] = d[i + 2] = y;
+    }
+  }
+
+  let jobId = 0;
+  function feedWorkers() {
+    if (video.readyState < 2 || !video.videoWidth) return;
+    for (const slot of workers) {
+      if (!slot.ready || slot.busy || slot.dead) continue;
+      const pass = PASSES[passIdx++ % PASSES.length];
+      const f = frameImage(pass);
+      slot.busy = true;
+      slot.job = { sx: f.sx, sy: f.sy, scale: f.scale };
+      slot.w.postMessage({ id: ++jobId, pass, w: f.img.width, h: f.img.height, buf: f.img.data.buffer },
+                         [f.img.data.buffer]);
+    }
+  }
+
+  let nativeBusy = false;
+  async function runNative() {
+    if (!detector || nativeBusy || video.readyState < 2) return;
+    nativeBusy = true;
+    try {
+      const codes = await detector.detect(video);
+      if (codes.length) found(codes.filter((c) => c.rawValue).map((c) => ({
+        text: c.rawValue,
+        pts: (c.cornerPoints || []).map((p) => ({ x: p.x, y: p.y }))
+      })));
+    } catch (e) { detector = null; }
+    nativeBusy = false;
+  }
+
+  function runJsQR() {
+    if (!fallbackJsQR || typeof jsQR !== "function" || video.readyState < 2) return;
+    const f = frameImage("fast");
+    const r = jsQR(f.img.data, f.img.width, f.img.height, { inversionAttempts: "attemptBoth" });
+    if (r && r.data) found([{ text: r.data, pts: [r.location.topLeftCorner, r.location.topRightCorner,
+      r.location.bottomRightCorner, r.location.bottomLeftCorner].map((p) => mapPts1(p, f)) }]);
+  }
+
+  // Positions back to camera pixels
+  function mapPts1(p, job) { return { x: job.sx + p.x / job.scale, y: job.sy + p.y / job.scale }; }
+  function mapPts(pos, job) {
+    if (!pos) return [];
+    return [pos.topLeft, pos.topRight, pos.bottomRight, pos.bottomLeft].filter(Boolean).map((p) => mapPts1(p, job));
+  }
+
+  // Outline found codes on screen ---------------------------------------------
+  let marks = [];
+  function found(list) {
+    const now = Date.now();
+    for (const c of list) {
+      const text = String(c.text).trim();
+      if (!text) continue;
+      marks.push({ pts: c.pts, until: now + 500 });
+      seenFromCamera(text);
+    }
+  }
+
+  function drawMarks() {
+    const r = overlay.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const W = Math.round(r.width * dpr), H = Math.round(r.height * dpr);
+    if (overlay.width !== W || overlay.height !== H) { overlay.width = W; overlay.height = H; }
+    octx.clearRect(0, 0, W, H);
+    const now = Date.now();
+    marks = marks.filter((m) => m.until > now);
+    if (!marks.length || !video.videoWidth) return;
+    // same math as object-fit: cover
+    const s = Math.max(W / video.videoWidth, H / video.videoHeight);
+    const ox = (W - video.videoWidth * s) / 2, oy = (H - video.videoHeight * s) / 2;
+    octx.lineWidth = 5 * dpr; octx.strokeStyle = "#35e06f"; octx.lineJoin = "round";
+    for (const m of marks) {
+      if (m.pts.length < 3) continue;
+      octx.beginPath();
+      m.pts.forEach((p, i) => (i ? octx.lineTo : octx.moveTo).call(octx, ox + p.x * s, oy + p.y * s));
+      octx.closePath(); octx.stroke();
+    }
+  }
+
+  // Main loop: runs every camera frame where supported
+  let lastFrameTime = -1;
+  function tick(now, meta) {
+    try {
+      // one gray copy per new camera frame for the stack pass
+      const t = meta ? meta.mediaTime : video.currentTime;
+      if (video.readyState >= 2 && t !== lastFrameTime) { lastFrameTime = t; rememberFrame(); }
+      feedWorkers(); runNative(); runJsQR(); drawMarks(); } catch (e) {}
+    if (video.requestVideoFrameCallback && !video.paused) video.requestVideoFrameCallback(tick);
+    else requestAnimationFrame(tick);
+  }
+  function loop() { tick(); }
+
+  // Camera tuning: continuous focus and exposure, light (torch) if the phone has one
+  async function tuneCamera() {
+    const track = stream && stream.getVideoTracks()[0];
+    if (!track || !track.getCapabilities) return;
+    const caps = track.getCapabilities();
+    const adv = {};
+    if (caps.focusMode && caps.focusMode.includes("continuous")) adv.focusMode = "continuous";
+    if (caps.exposureMode && caps.exposureMode.includes("continuous")) adv.exposureMode = "continuous";
+    if (caps.whiteBalanceMode && caps.whiteBalanceMode.includes("continuous")) adv.whiteBalanceMode = "continuous";
+    if (Object.keys(adv).length) { try { await track.applyConstraints({ advanced: [adv] }); } catch (e) {} }
+    if (caps.torch) {
+      torchBtn.style.display = "block";
+      const on = localStorage.getItem("scanTorch") === "1";
+      setTorch(on);
+    }
+  }
+  async function setTorch(on) {
+    const track = stream && stream.getVideoTracks()[0];
+    if (!track) return;
+    try { await track.applyConstraints({ advanced: [{ torch: on }] }); } catch (e) { return; }
+    torchBtn.classList.toggle("on", on);
+    torchBtn.textContent = on ? "Light on" : "Light";
+    localStorage.setItem("scanTorch", on ? "1" : "0");
+  }
+  torchBtn.addEventListener("click", () => setTorch(!torchBtn.classList.contains("on")));
 
   async function keepAwake() {
     try { if ("wakeLock" in navigator) wakeLock = await navigator.wakeLock.request("screen"); } catch (e) {}
@@ -316,10 +557,12 @@
       if (!cameraAlive()) {
         if (stream) stream.getTracks().forEach((t) => t.stop());
         stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 960 } },
+          video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 },
+                   frameRate: { ideal: 30 } },
           audio: false
         });
         video.srcObject = stream;
+        tuneCamera();
       }
       await video.play();
       startBtn.style.display = "none";
@@ -431,6 +674,7 @@
     trustSteps();
   }
 
+  startWorkers();
   setupDetector().then(loop);
   // The camera was on last time: start it again without a tap
   if (localStorage.getItem("scanCameraOn") === "1") startCamera(false);
